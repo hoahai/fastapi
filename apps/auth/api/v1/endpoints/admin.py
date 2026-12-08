@@ -16,6 +16,7 @@ from shared.auth.admin_repo import (
     remove_tenant_app_role,
     remove_tenant_app_roles_for_tenant,
     send_password_reset_for_user,
+    set_password_for_user,
     set_auth_user_banned,
     set_tenant_app_role,
     set_tenant_user_status,
@@ -34,6 +35,7 @@ from shared.auth.invitations_repo import (
 )
 from shared.auth.permissions_cache import permission_cache
 from shared.auth.profile_repo import compose_full_name, upsert_profile_basic_info
+from shared.auth.password_policy import validate_password_policy
 from shared.auth.roles import (
     ADMIN_MANAGE_PERMISSION_KEYS,
     ROLE_ADMIN,
@@ -1029,6 +1031,42 @@ def _user_exists_anywhere(
     return any(str(item.get("userId") or "").strip() == user_id for item in rows)
 
 
+def _require_manageable_user_id(
+    *,
+    result,
+    is_super_admin: bool,
+    admin_scopes: set[tuple[str, str]] | None,
+    user_id: str,
+) -> str:
+    normalized_user_id = str(user_id or "").strip()
+    if not normalized_user_id:
+        raise HTTPException(status_code=400, detail="user_id is required")
+
+    scoped_rows = _list_users_payload(
+        result=result,
+        is_super_admin=is_super_admin,
+        admin_scopes=admin_scopes,
+        include_all_tenants=None,
+    ).get("items")
+    scoped_items = scoped_rows if isinstance(scoped_rows, list) else []
+    can_manage_target = any(
+        str(item.get("userId") or "").strip() == normalized_user_id
+        for item in scoped_items
+        if isinstance(item, dict)
+    )
+    if can_manage_target:
+        return normalized_user_id
+
+    user_exists = _user_exists_anywhere(
+        user_id=normalized_user_id,
+        current_tenant_id=result.access.tenant_id,
+        current_app_id=result.access.app_id,
+    )
+    if user_exists and not is_super_admin:
+        raise HTTPException(status_code=403, detail="Forbidden tenant/app scope")
+    raise HTTPException(status_code=404, detail="User not found")
+
+
 def _update_user_access_impl(request: Request, user_id: str, payload: dict[str, object]) -> dict[str, object]:
     result, is_super_admin, admin_scopes = _require_admin(request)
     normalized_user_id = str(user_id or "").strip()
@@ -1220,28 +1258,12 @@ def send_user_password_reset_route(
         - Never returns password values, recovery tokens, or service-role secrets
     """
     result, is_super_admin, admin_scopes = _require_admin(request)
-    normalized_user_id = str(user_id or "").strip()
-    if not normalized_user_id:
-        raise HTTPException(status_code=400, detail="user_id is required")
-
-    scoped_rows = _list_users_payload(
+    normalized_user_id = _require_manageable_user_id(
         result=result,
         is_super_admin=is_super_admin,
         admin_scopes=admin_scopes,
-        include_all_tenants=None,
-    ).get("items")
-    scoped_items = scoped_rows if isinstance(scoped_rows, list) else []
-    can_manage_target = any(str(item.get("userId") or "").strip() == normalized_user_id for item in scoped_items if isinstance(item, dict))
-
-    if not can_manage_target:
-        user_exists = _user_exists_anywhere(
-            user_id=normalized_user_id,
-            current_tenant_id=result.access.tenant_id,
-            current_app_id=result.access.app_id,
-        )
-        if user_exists and not is_super_admin:
-            raise HTTPException(status_code=403, detail="Forbidden tenant/app scope")
-        raise HTTPException(status_code=404, detail="User not found")
+        user_id=user_id,
+    )
 
     redirect_to = _password_reset_redirect_url(request)
     try:
@@ -1261,6 +1283,67 @@ def send_user_password_reset_route(
         "status": "sent",
         "delivery": "supabase_recovery_email",
         "redirectTo": redirect_to,
+    }
+
+
+@router.post("/users/{user_id}/password")
+def set_user_password_route(
+    request: Request,
+    user_id: str,
+    payload: dict = Body(...),
+):
+    """
+    Set a scoped user's password directly from the admin user-management flow.
+
+    Example request:
+        POST /api/auth/v1/admin/users/762fec4b-1da3-4ba7-80e2-dd21622b6e0d/password
+        {
+          "password": "TempPass2026!"
+        }
+
+    Example response:
+        {
+          "userId": "762fec4b-1da3-4ba7-80e2-dd21622b6e0d",
+          "status": "updated",
+          "delivery": "admin_set_password"
+        }
+
+    Requirements:
+        - Requires Authorization: Bearer <Supabase JWT>
+        - Requires X-Tenant-Id
+        - Requires `workspace.super_admin` permission
+        - Target must be visible in the admin user's permitted scope
+        - Password must be at least 8 characters and include at least one letter and one number
+        - The password is sent only to the auth provider and is never returned in the response
+        - This action does not send a password-reset email
+    """
+    result, is_super_admin, admin_scopes = _require_admin(request)
+    normalized_user_id = _require_manageable_user_id(
+        result=result,
+        is_super_admin=is_super_admin,
+        admin_scopes=admin_scopes,
+        user_id=user_id,
+    )
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Invalid payload")
+
+    password = payload.get("password")
+    validation_error = validate_password_policy(password)
+    if validation_error:
+        raise HTTPException(status_code=400, detail=validation_error)
+
+    try:
+        set_password_for_user(
+            user_id=normalized_user_id,
+            password=password,
+        )
+    except SupabaseClientError as exc:
+        raise HTTPException(status_code=502, detail="Unable to set the user's password. Verify Supabase auth configuration and retry.") from exc
+
+    return {
+        "userId": normalized_user_id,
+        "status": "updated",
+        "delivery": "admin_set_password",
     }
 
 

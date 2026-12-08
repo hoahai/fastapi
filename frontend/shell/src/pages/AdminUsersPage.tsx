@@ -32,6 +32,7 @@ import { resolveSharedLoadingContract } from "@shared/components/status/loadingC
 import { FRONTEND_CACHE_TTL_MS } from "@shared/cache";
 import { resolveCriteriaLoadPlan } from "@shared/hooks/useCriteriaLoadPolicy";
 import { useAuth } from "@shared/auth/useAuth";
+import { validatePasswordAgainstPolicy } from "@shared/auth/passwordRules";
 
 type RoleItem = {
   key: string;
@@ -127,6 +128,8 @@ type PasswordResetTarget = {
   userId: string;
   email: string | null;
 };
+
+type PasswordResetMode = "email" | "direct";
 
 type EditAssignmentRow = {
   id: string;
@@ -629,7 +632,11 @@ export default function AdminUsersPage() {
   const [isEditUnsavedDialogOpen, setIsEditUnsavedDialogOpen] = useState(false);
   const [savingEdit, setSavingEdit] = useState(false);
   const [passwordResetTarget, setPasswordResetTarget] = useState<PasswordResetTarget | null>(null);
+  const [passwordResetMode, setPasswordResetMode] = useState<PasswordResetMode>("email");
+  const [adminPassword, setAdminPassword] = useState("");
+  const [adminPasswordConfirmation, setAdminPasswordConfirmation] = useState("");
   const [sendingPasswordReset, setSendingPasswordReset] = useState(false);
+  const [settingPassword, setSettingPassword] = useState(false);
   const editModalClearTimerRef = useRef<number | null>(null);
 
   const [disableTarget, setDisableTarget] = useState<DisableTarget | null>(null);
@@ -1250,8 +1257,50 @@ export default function AdminUsersPage() {
         },
       });
       setPasswordResetTarget(null);
+      setPasswordResetMode("email");
+      setAdminPassword("");
+      setAdminPasswordConfirmation("");
     } finally {
       setSendingPasswordReset(false);
+    }
+  }
+
+  const directPasswordValidationError = useMemo(() => {
+    if (passwordResetMode !== "direct") {
+      return null;
+    }
+    const policyError = validatePasswordAgainstPolicy(adminPassword);
+    if (policyError) {
+      return policyError;
+    }
+    if (adminPassword !== adminPasswordConfirmation) {
+      return "New password and confirmation must match.";
+    }
+    return null;
+  }, [adminPassword, adminPasswordConfirmation, passwordResetMode]);
+
+  async function handleSetPasswordConfirmed() {
+    if (!passwordResetTarget || directPasswordValidationError) {
+      return;
+    }
+    setSettingPassword(true);
+    try {
+      await requestJson(`/api/auth/v1/admin/users/${encodeURIComponent(passwordResetTarget.userId)}/password`, {
+        method: "POST",
+        body: {
+          password: adminPassword,
+        },
+        successToast: {
+          title: "Password updated",
+          message: `A new password was set for ${passwordResetTarget.email || passwordResetTarget.userId}.`,
+        },
+      });
+      setPasswordResetTarget(null);
+      setPasswordResetMode("email");
+      setAdminPassword("");
+      setAdminPasswordConfirmation("");
+    } finally {
+      setSettingPassword(false);
     }
   }
 
@@ -1359,11 +1408,11 @@ export default function AdminUsersPage() {
   function handleEditModalOpenChange(nextOpen: boolean) {
     const allowClose = canModalClose({
       nextOpen,
-      isBusy: savingEdit || sendingPasswordReset,
+      isBusy: savingEdit || sendingPasswordReset || settingPassword,
       hasUnsavedChanges: hasEditChanges,
     });
     if (!allowClose) {
-      if (!nextOpen && hasEditChanges && !savingEdit && !sendingPasswordReset) {
+      if (!nextOpen && hasEditChanges && !savingEdit && !sendingPasswordReset && !settingPassword) {
         setIsEditUnsavedDialogOpen(true);
       }
       return;
@@ -1711,14 +1760,14 @@ export default function AdminUsersPage() {
         <DialogContent
           className="max-w-[860px] rounded-xl bg-white p-6"
           onEscapeKeyDown={(event) => {
-            if (savingEdit || sendingPasswordReset) {
+            if (savingEdit || sendingPasswordReset || settingPassword) {
               event.preventDefault();
             }
           }}
           onInteractOutside={(event) => {
             if (
               shouldBlockOutsideClose({
-                isBusy: savingEdit || sendingPasswordReset,
+                isBusy: savingEdit || sendingPasswordReset || settingPassword,
                 hasUnsavedChanges: hasEditChanges,
               })
             ) {
@@ -1830,11 +1879,16 @@ export default function AdminUsersPage() {
             {editingUser ? (
               <Button
                 variant="outline"
-                onClick={() => setPasswordResetTarget({ userId: editingUser.userId, email: editingUser.email })}
-                disabled={savingEdit || sendingPasswordReset}
+                onClick={() => {
+                  setPasswordResetMode("email");
+                  setAdminPassword("");
+                  setAdminPasswordConfirmation("");
+                  setPasswordResetTarget({ userId: editingUser.userId, email: editingUser.email });
+                }}
+                disabled={savingEdit || sendingPasswordReset || settingPassword}
               >
-                {sendingPasswordReset ? <Spinner className="size-4" /> : <ShieldCheck className="size-4" />}
-                {sendingPasswordReset ? "Sending..." : "Send password reset"}
+                {sendingPasswordReset || settingPassword ? <Spinner className="size-4" /> : <ShieldCheck className="size-4" />}
+                {sendingPasswordReset || settingPassword ? "Working..." : "Reset password"}
               </Button>
             ) : null}
             {shouldShowSaveButton ? (
@@ -1900,16 +1954,27 @@ export default function AdminUsersPage() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={Boolean(passwordResetTarget)} onOpenChange={(open) => !open && !sendingPasswordReset && setPasswordResetTarget(null)}>
+      <Dialog
+        open={Boolean(passwordResetTarget)}
+        onOpenChange={(open) => {
+          if (open || sendingPasswordReset || settingPassword) {
+            return;
+          }
+          setPasswordResetTarget(null);
+          setPasswordResetMode("email");
+          setAdminPassword("");
+          setAdminPasswordConfirmation("");
+        }}
+      >
         <DialogContent
           className="max-w-[560px]"
           onEscapeKeyDown={(event) => {
-            if (sendingPasswordReset) {
+            if (sendingPasswordReset || settingPassword) {
               event.preventDefault();
             }
           }}
           onInteractOutside={(event) => {
-            if (sendingPasswordReset) {
+            if (sendingPasswordReset || settingPassword) {
               event.preventDefault();
             }
           }}
@@ -1917,30 +1982,90 @@ export default function AdminUsersPage() {
           <DialogClose
             className="absolute right-4 top-4 rounded-md p-1 text-slate-500 transition-colors hover:text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none"
             aria-label="Close password reset modal"
-            disabled={sendingPasswordReset}
+            disabled={sendingPasswordReset || settingPassword}
           >
             <X className="size-4" />
           </DialogClose>
           <DialogHeader>
-            <DialogTitle>Send password reset</DialogTitle>
+            <DialogTitle>Reset password</DialogTitle>
           </DialogHeader>
 
-          <p className="text-sm text-slate-700">
-            Send a secure password-reset email to <span className="font-semibold">{passwordResetTarget?.email || passwordResetTarget?.userId}</span>?
-          </p>
-          <p className="text-xs text-slate-500">
-            This sends a Supabase recovery email. No password or reset token is exposed in the admin UI.
-          </p>
+          <div className="mt-4 grid grid-cols-2 gap-2 rounded-lg border border-slate-200 bg-slate-50 p-1">
+            <Button
+              type="button"
+              variant={passwordResetMode === "email" ? "default" : "ghost"}
+              onClick={() => setPasswordResetMode("email")}
+              disabled={sendingPasswordReset || settingPassword}
+            >
+              Send reset email
+            </Button>
+            <Button
+              type="button"
+              variant={passwordResetMode === "direct" ? "default" : "ghost"}
+              onClick={() => setPasswordResetMode("direct")}
+              disabled={sendingPasswordReset || settingPassword}
+            >
+              Set password directly
+            </Button>
+          </div>
+
+          {passwordResetMode === "email" ? (
+            <>
+              <p className="mt-4 text-sm text-slate-700">
+                Send a secure password-reset email to <span className="font-semibold">{passwordResetTarget?.email || passwordResetTarget?.userId}</span>?
+              </p>
+              <p className="text-xs text-slate-500">
+                The user will choose a new password from the Supabase recovery link. No password or reset token is exposed in the admin UI.
+              </p>
+            </>
+          ) : (
+            <div className="mt-4 space-y-3">
+              <LabeledField label="New password">
+                <Input
+                  type="password"
+                  autoComplete="new-password"
+                  value={adminPassword}
+                  onChange={(event) => setAdminPassword(event.target.value)}
+                  disabled={settingPassword}
+                  placeholder="Enter a temporary password"
+                />
+              </LabeledField>
+              <LabeledField label="Confirm new password">
+                <Input
+                  type="password"
+                  autoComplete="new-password"
+                  value={adminPasswordConfirmation}
+                  onChange={(event) => setAdminPasswordConfirmation(event.target.value)}
+                  disabled={settingPassword}
+                  placeholder="Re-enter the temporary password"
+                />
+              </LabeledField>
+              <p className="text-xs text-slate-500">
+                The password is applied immediately and no email is sent. Share it with the user securely.
+              </p>
+              {directPasswordValidationError ? <p className="text-sm text-rose-600">{directPasswordValidationError}</p> : null}
+            </div>
+          )}
 
           <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => void handleSendPasswordResetConfirmed()}
-              disabled={sendingPasswordReset}
-            >
-              {sendingPasswordReset ? <Spinner className="size-4" /> : <ShieldCheck className="size-4" />}
-              {sendingPasswordReset ? "Sending..." : "Send password reset"}
-            </Button>
+            {passwordResetMode === "email" ? (
+              <Button
+                variant="outline"
+                onClick={() => void handleSendPasswordResetConfirmed()}
+                disabled={sendingPasswordReset || settingPassword}
+              >
+                {sendingPasswordReset ? <Spinner className="size-4" /> : <ShieldCheck className="size-4" />}
+                {sendingPasswordReset ? "Sending..." : "Send password reset"}
+              </Button>
+            ) : (
+              <Button
+                onClick={() => void handleSetPasswordConfirmed()}
+                disabled={settingPassword || Boolean(directPasswordValidationError)}
+              >
+                {settingPassword ? <Spinner className="size-4" /> : <ShieldCheck className="size-4" />}
+                {settingPassword ? "Updating..." : "Set password"}
+              </Button>
+            )}
           </DialogFooter>
         </DialogContent>
       </Dialog>

@@ -478,6 +478,36 @@ def _safe_decode_text(payload: bytes) -> str:
     return payload.decode("utf-8", errors="replace")
 
 
+_SENSITIVE_LOG_KEYS = {
+    "accesstoken",
+    "clientsecret",
+    "confirmpassword",
+    "password",
+    "refreshtoken",
+    "secret",
+    "servicerolekey",
+    "token",
+}
+
+
+def _redact_sensitive_log_value(value: object) -> object:
+    if isinstance(value, dict):
+        redacted: dict[object, object] = {}
+        for key, item in value.items():
+            normalized_key = str(key or "").replace("_", "").replace("-", "").lower()
+            is_sensitive = (
+                normalized_key in _SENSITIVE_LOG_KEYS
+                or "password" in normalized_key
+                or normalized_key.endswith("token")
+                or normalized_key.endswith("secret")
+            )
+            redacted[key] = "[REDACTED]" if is_sensitive else _redact_sensitive_log_value(item)
+        return redacted
+    if isinstance(value, list):
+        return [_redact_sensitive_log_value(item) for item in value]
+    return value
+
+
 def _normalize_query_params(params: object) -> dict[str, object] | None:
     if not params:
         return None
@@ -552,6 +582,7 @@ async def request_response_logger_middleware(request: Request, call_next):
                 if request_json is not None
                 else _safe_decode_text(body_bytes)
             )
+            request_body = _redact_sensitive_log_value(request_body)
         else:
             request_body = None
         request_params = _normalize_query_params(request.query_params)

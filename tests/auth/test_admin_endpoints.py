@@ -4,12 +4,15 @@ from unittest.mock import patch
 
 from fastapi import HTTPException
 
+from shared.middleware import _redact_sensitive_log_value
+
 from apps.auth.api.v1.endpoints.admin import (
     _password_reset_redirect_url,
     create_invitation_admin_route,
     load_admin_users_page_route,
     list_roles_route,
     revoke_invitation_admin_route,
+    set_user_password_route,
     send_user_password_reset_route,
     update_user_access_v2_route,
 )
@@ -657,6 +660,57 @@ class AdminEndpointTests(unittest.TestCase):
                 send_user_password_reset_route(request=request, user_id="target-user")
 
         self.assertEqual(exc.exception.status_code, 403)
+
+    def test_set_password_super_admin_allowed_without_returning_password(self):
+        request = self._request()
+        with patch("apps.auth.api.v1.endpoints.admin.authorize_bearer_for_tenant_app", return_value=_super_admin_result()), patch(
+            "apps.auth.api.v1.endpoints.admin._list_users_payload",
+            return_value={"items": [{"userId": "target-user", "email": "target@example.com"}]},
+        ), patch(
+            "apps.auth.api.v1.endpoints.admin.set_password_for_user",
+        ) as mock_set_password:
+            response = set_user_password_route(
+                request=request,
+                user_id="target-user",
+                payload={"password": "TempPass2026!"},
+            )
+
+        mock_set_password.assert_called_once_with(user_id="target-user", password="TempPass2026!")
+        self.assertEqual(response["userId"], "target-user")
+        self.assertEqual(response["status"], "updated")
+        self.assertEqual(response["delivery"], "admin_set_password")
+        self.assertNotIn("password", response)
+
+    def test_set_password_rejects_weak_password(self):
+        request = self._request()
+        with patch("apps.auth.api.v1.endpoints.admin.authorize_bearer_for_tenant_app", return_value=_super_admin_result()), patch(
+            "apps.auth.api.v1.endpoints.admin._list_users_payload",
+            return_value={"items": [{"userId": "target-user"}]},
+        ), patch("apps.auth.api.v1.endpoints.admin.set_password_for_user") as mock_set_password:
+            with self.assertRaises(HTTPException) as exc:
+                set_user_password_route(
+                    request=request,
+                    user_id="target-user",
+                    payload={"password": "short"},
+                )
+
+        self.assertEqual(exc.exception.status_code, 400)
+        mock_set_password.assert_not_called()
+
+    def test_sensitive_password_values_are_redacted_from_log_payloads(self):
+        payload = {
+            "password": "TempPass2026!",
+            "nested": [{"confirm_password": "TempPass2026!"}],
+            "safe": "visible",
+        }
+        self.assertEqual(
+            _redact_sensitive_log_value(payload),
+            {
+                "password": "[REDACTED]",
+                "nested": [{"confirm_password": "[REDACTED]"}],
+                "safe": "visible",
+            },
+        )
 
     def test_password_reset_redirect_url_uses_host_from_auth_invite_base(self):
         request = SimpleNamespace(

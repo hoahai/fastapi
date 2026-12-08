@@ -616,6 +616,22 @@ def send_password_reset_for_user(*, user_id: str, redirect_to: str | None = None
     return email.lower()
 
 
+def set_password_for_user(*, user_id: str, password: str) -> None:
+    normalized_user_id = str(user_id or "").strip()
+    if not normalized_user_id:
+        raise SupabaseClientError("user_id is required")
+    if not isinstance(password, str) or not password:
+        raise SupabaseClientError("password is required")
+
+    auth_user = _provider().get_auth_user_by_id(user_id=normalized_user_id)
+    if not isinstance(auth_user, dict) or not auth_user:
+        raise SupabaseClientError("Target user was not found in the auth provider")
+    _provider().update_auth_user_by_id(
+        user_id=normalized_user_id,
+        attributes={"password": password},
+    )
+
+
 def set_auth_user_banned(*, user_id: str, banned: bool) -> None:
     normalized_user_id = str(user_id or "").strip()
     if not normalized_user_id:
